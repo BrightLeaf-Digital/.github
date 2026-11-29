@@ -254,7 +254,7 @@ jobs:
 
       # A "silence is golden" index.php in every directory that lacks one, so a host with
       # directory listing enabled shows an empty page. Kept in step with scripts/bundle-plugin.sh.
-      # Only directories named in zip_files reach the zip; a root index.php ships only if listed.
+      # Subdirectories reach the zip through zip_files; the zip steps add the root index.php.
       - name: Add index.php to every directory
         run: |
           find . \( -name .git -o -name node_modules \) -prune -o -type d -exec sh -c '[ -e "$1/index.php" ] || printf "<?php\n// Silence is golden.\n" > "$1/index.php"' _ {} \;
@@ -264,6 +264,8 @@ jobs:
         run: |
           mkdir -p build
           zip -r build/plugin.zip ${{ inputs.zip_files }}
+          # The root index.php ships whether or not zip_files names it (a re-add just updates it).
+          zip build/plugin.zip index.php
 
       - name: Deploy to Freemius
         if: ${{ needs.release_config.outputs.deploy_to_freemius == 'true' }}
@@ -340,6 +342,7 @@ jobs:
             # build/ is only created by the Create Zip step, which is skipped on this path.
             mkdir -p build
             zip -r build/local-plugin.zip ${{ inputs.zip_files }}
+            zip build/local-plugin.zip index.php
             unzip build/local-plugin.zip -d plugin-dir
           fi
 
