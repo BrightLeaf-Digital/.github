@@ -252,6 +252,13 @@ jobs:
           rm -rf bin
           composer dump-autoload
 
+      # A "silence is golden" index.php in every directory that lacks one, so a host with
+      # directory listing enabled shows an empty page. Kept in step with scripts/bundle-plugin.sh.
+      # Only directories named in zip_files reach the zip; a root index.php ships only if listed.
+      - name: Add index.php to every directory
+        run: |
+          find . \( -name .git -o -name node_modules \) -prune -o -type d -exec sh -c '[ -e "$1/index.php" ] || printf "<?php\n// Silence is golden.\n" > "$1/index.php"' _ {} \;
+
       - name: Create Zip
         if: ${{ needs.release_config.outputs.deploy_to_freemius == 'true' }}
         run: |
