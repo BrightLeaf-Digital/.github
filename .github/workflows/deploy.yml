@@ -501,7 +501,9 @@ jobs:
           # Use gfm, --wrap=none and strip trailing spaces to avoid unintended line breaks
           find docs -name "*.md" -exec sh -c 'sed "s/[[:space:]]*$//" "$1" | pandoc -f gfm -t html --wrap=none -o "$1.html"' _ {} \;
           # Zip and POST; a rejected sync fails the release so the docs gap is visible.
-          zip -r docs.zip docs/
+          # The docs endpoint accepts directories and Markdown/HTML only, so leave out the
+          # silence-is-golden index.php files added for the plugin zip.
+          zip -r docs.zip docs/ -x '*/index.php'
           umask 077
           printf 'x-api-key: %s\n' "$API_KEY" > "$RUNNER_TEMP/docs-headers"
           curl -sS --fail-with-body -X POST "$DOCS_SYNC_URL" \
