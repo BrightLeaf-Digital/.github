@@ -393,6 +393,11 @@ jobs:
           svn --version
           svn checkout "$SVN_URL" wporg
 
+          # Clean up and update before the mirror, never after: `svn update` restores files
+          # that rsync deleted, so they would never show as missing and never be removed.
+          svn cleanup wporg || true
+          svn update wporg
+
           rsync -rc --delete \
             --exclude ".git" \
             --exclude ".gitignore" \
@@ -402,8 +407,6 @@ jobs:
             "$BUILD_DIR"/ wporg/trunk/
 
           cd wporg
-          svn cleanup . || true
-          svn update
 
           # Add all new files and directories recursively.
           svn add --force trunk --auto-props --parents
