@@ -48,6 +48,11 @@ on:
         description: 'Files and directories to include in the zip'
         type: string
         required: false
+      verify_zip_exclude:
+        description: 'Space-separated globs of tracked files the zip may leave out on purpose (see scripts/verify-release-zip.sh in this repo)'
+        type: string
+        required: false
+        default: ''
       version:
         description: 'Version to deploy (optional, overrides tag)'
         required: false
@@ -266,6 +271,47 @@ jobs:
           zip -r build/plugin.zip ${{ inputs.zip_files }}
           # The root index.php ships whether or not zip_files names it (a re-add just updates it).
           zip build/plugin.zip index.php
+
+      # zip_files is an allowlist, so a new directory it does not name silently disappears
+      # from the release. Check the artifact against the tracked source, and the bundled
+      # core against its pinned tag, before anything is published. The checker lives in this
+      # (public) repo at scripts/verify-release-zip.sh; the local build runs the same file.
+      # The WordPress.org-only path builds its zip later from the same zip_files, so an
+      # identical zip is checked here.
+      - name: Verify zip contents
+        env:
+          ZIP_FILES: ${{ inputs.zip_files }}
+          VERIFY_ZIP_EXCLUDE: ${{ inputs.verify_zip_exclude }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/BrightLeaf-Digital/.github/main/scripts/verify-release-zip.sh -o "$RUNNER_TEMP/verify-release-zip.sh"
+          chmod +x "$RUNNER_TEMP/verify-release-zip.sh"
+
+          ZIP="build/plugin.zip"
+          if [ ! -f "$ZIP" ]; then
+            ZIP="$RUNNER_TEMP/verify-plugin.zip"
+            # Word splitting is intended: zip_files is a list of patterns.
+            # shellcheck disable=SC2086
+            zip -rq "$ZIP" $ZIP_FILES
+            zip -q "$ZIP" index.php
+          fi
+
+          # The pinned core tag, over the same SSH key Composer used.
+          # composer config may have rewritten repositories from an object to a list.
+          CORE_REPO=$(jq -r '[.repositories[]? | select(.type == "vcs" and ((.url // "") | test("gravityops"))) | .url][0] // "git@github.com:BrightLeaf-Digital/gravityops.git"' composer.json)
+          CORE_ARGS=()
+          if jq -e '.require["gravityops/core"]' composer.json >/dev/null; then
+            git clone --quiet --no-checkout "$CORE_REPO" "$RUNNER_TEMP/gravityops"
+            CORE_ARGS=(--core-dir "$RUNNER_TEMP/gravityops")
+          fi
+
+          EXCLUDE_ARGS=()
+          set -f # the patterns are for the checker, not for the shell
+          for pattern in $VERIFY_ZIP_EXCLUDE; do
+            EXCLUDE_ARGS+=(--exclude "$pattern")
+          done
+          set +f
+
+          "$RUNNER_TEMP/verify-release-zip.sh" "${CORE_ARGS[@]}" "${EXCLUDE_ARGS[@]}" "$ZIP" "$GITHUB_WORKSPACE"
 
       - name: Deploy to Freemius
         if: ${{ needs.release_config.outputs.deploy_to_freemius == 'true' }}
