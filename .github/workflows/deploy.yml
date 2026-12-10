@@ -211,6 +211,34 @@ jobs:
         with:
           ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY_GRAVITYOPS_CORE }}
 
+      # Composer resolves for the PHP running the job (8.3) unless told otherwise, so
+      # league/commonmark pulled in nette/utils 4.1 (PHP 8.2) and every plugin declaring
+      # 8.0 or 8.1 shipped a vendor whose platform check refuses to load below 8.2 (IAWGF
+      # 1.9-1.11 are fatal on 8.1). Resolve for the plugin's declared Requires PHP instead.
+      # Same logic as scripts/lib/php-platform.sh in the scripts repo; keep them in step.
+      - name: Pin the Composer platform to Requires PHP
+        run: |
+          MAIN_FILE=$(grep -l "Plugin Name:" ./*.php | head -n 1)
+          REQUIRED=$(grep -m1 -iE '^[[:space:]*#@]*Requires PHP:' "$MAIN_FILE" | sed -E 's/.*Requires PHP:[[:space:]]*//I; s/[[:space:]]+$//' || true)
+          if [ -z "$REQUIRED" ] && [ -f readme.txt ]; then
+            REQUIRED=$(grep -m1 -iE '^Requires PHP:' readme.txt | sed -E 's/.*Requires PHP:[[:space:]]*//I; s/[[:space:]]+$//' || true)
+          fi
+          if ! [[ "$REQUIRED" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::No valid Requires PHP in $MAIN_FILE or readme.txt; cannot pin the Composer platform."
+            exit 1
+          fi
+          [[ "$REQUIRED" =~ ^[0-9]+\.[0-9]+$ ]] && REQUIRED="$REQUIRED.0"
+          CURRENT=$(jq -r '.config.platform.php // empty' composer.json)
+          # A plugin that already pins a patch release of its minimum (the PHP Compatibility
+          # Scanner, 7.4.33), or a lower version, keeps that pin; a pin above the minimum is replaced.
+          if [ -n "$CURRENT" ] && [ "$(printf '%s\n%s\n' "$(cut -d. -f1,2 <<< "$CURRENT")" "$(cut -d. -f1,2 <<< "$REQUIRED")" | sort -V | head -1)" = "$(cut -d. -f1,2 <<< "$CURRENT")" ]; then
+            echo "Composer platform already pinned to PHP $CURRENT (Requires PHP $REQUIRED)"
+          else
+            composer config platform.php "$REQUIRED"
+            echo "Composer platform pinned to PHP $REQUIRED"
+          fi
+          echo "REQUIRES_PHP=$REQUIRED" >> "$GITHUB_ENV"
+
       - name: Install Production Dependencies
         run: |
           composer config repositories.gravityops-local --unset
@@ -218,6 +246,19 @@ jobs:
           composer config prefer-stable true
           CORE_VERSION=$(jq -r '.require["gravityops/core"]' composer.json)
           composer require "gravityops/core:${CORE_VERSION}@stable" --update-no-dev --no-progress --optimize-autoloader --no-interaction
+
+      # Before Strauss, which deletes the packages it copies and with them the platform check.
+      - name: Check the vendor loads on Requires PHP
+        run: |
+          ID=$(grep -oE 'PHP_VERSION_ID >= [0-9]+' vendor/composer/platform_check.php 2>/dev/null | head -n 1 | grep -oE '[0-9]+$' || true)
+          if [ -n "$ID" ]; then
+            NEEDED="$((ID / 10000)).$((ID / 100 % 100)).$((ID % 100))"
+            if [ "$(printf '%s\n%s\n' "$NEEDED" "$REQUIRES_PHP" | sort -V | tail -1)" != "$REQUIRES_PHP" ]; then
+              echo "::error::vendor/composer/platform_check.php requires PHP $NEEDED, but the plugin declares Requires PHP $REQUIRES_PHP."
+              exit 1
+            fi
+            echo "vendor needs PHP $NEEDED; plugin declares $REQUIRES_PHP"
+          fi
 
       - name: Cleanup Vendor
         run: |
