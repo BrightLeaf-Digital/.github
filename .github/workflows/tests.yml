@@ -1,0 +1,259 @@
+name: 'Tests'
+
+# Runs a plugin's offline test suites: its PHP unit suite through Composer and, when
+# it has one, its JS suite. Callers run it on push and on a weekly schedule, so
+# internal plugins that never go through scripts/preflight.sh still get tested, and a
+# dependency or runner change shows up within a week even when nobody pushes.
+#
+# Offline only: no secrets reach the test steps and nothing here deploys. The suites
+# themselves must not call live sites; integration and E2E suites (crowded-backend's
+# Playwright cron, the wp eval-file test:integration scripts) stay out of this gate.
+#
+# scripts/php-test.sh in the scripts repo is the local equivalent: it runs the same
+# Composer script in a wordpress:cli-phpX.Y container. Here setup-php installs the
+# version instead. The script selection and the Requires PHP lookup follow that file
+# (and scripts/lib/php-platform.sh); keep them in step.
+#
+# PHP version: the plugin's Requires PHP (main plugin file, then readme.txt, then
+# composer.json's config.platform.php for core and the PHP Compatibility Scanner),
+# unless the caller passes php_version. Dependencies install from the lock file, so
+# Composer's platform check fails the run when a locked package needs a newer PHP than
+# the one under test - a real finding, as in php-test.sh.
+#
+# gravityops/core: suite plugins resolve core from the ../../../gravityops path
+# repository, which does not exist in a single-repo checkout. As deploy.yml does, the
+# path repository is unset and core is required at the plugin's pinned version from
+# the VCS repository over SSH, with SSH_PRIVATE_KEY_GRAVITYOPS_CORE. That is the core
+# the plugin ships with, not the local main checkout php-test.sh copies. The key is
+# removed from the agent before any test runs. Plugins that do not require core need
+# no secret at all.
+#
+# JS: run_js 'auto' (the default) runs package.json's test script (npm ci + npm test),
+# or Composer's test:js script when the PHP step ran test:php, so a plugin like
+# GravityOps AI Feed whose JS suite lives only in Composer still gets it. When the
+# Composer script that already ran calls node, npm or npx itself (Recurring Form
+# Submissions' `composer test`), auto skips the separate JS step so nothing runs
+# twice. 'true' forces the JS step and fails when there is no JS suite; 'false'
+# skips it.
+
+on:
+  workflow_call:
+    inputs:
+      php_version:
+        description: "PHP version to test on (e.g. '8.4'). Default: the plugin's Requires PHP"
+        required: false
+        type: string
+        default: ''
+      composer_script:
+        description: 'Composer script for the PHP suite. Default: test:php when defined, else test'
+        required: false
+        type: string
+        default: ''
+      run_js:
+        description: "Run the JS suite: 'auto' (when one exists and Composer did not already run it), 'true' or 'false'"
+        required: false
+        type: string
+        default: 'auto'
+      node_version:
+        description: 'Node version for JS suites and Composer scripts that call node'
+        required: false
+        type: string
+        default: 'lts/*'
+      working_directory:
+        description: 'Plugin directory inside the repository'
+        required: false
+        type: string
+        default: '.'
+    secrets:
+      SSH_PRIVATE_KEY_GRAVITYOPS_CORE:
+        description: 'Deploy key for BrightLeaf-Digital/gravityops; needed only when composer.json requires gravityops/core'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # A newer push to the same ref supersedes a running one.
+    concurrency:
+      group: tests-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    env:
+      # Composer stops a script after 300 seconds by default; the job timeout bounds it instead.
+      COMPOSER_PROCESS_TIMEOUT: 0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          PHP_INPUT: ${{ inputs.php_version }}
+          SCRIPT_INPUT: ${{ inputs.composer_script }}
+          RUN_JS: ${{ inputs.run_js }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          HAS_CORE_KEY: ${{ secrets.SSH_PRIVATE_KEY_GRAVITYOPS_CORE != '' }}
+        run: |
+          if [ ! -f composer.json ]; then
+            echo "::error::No composer.json in '$WORKING_DIRECTORY'; nothing to test."
+            exit 1
+          fi
+
+          # PHP version: input, else Requires PHP, else the composer platform pin.
+          PHP="$PHP_INPUT"
+          if [ -z "$PHP" ]; then
+            MAIN_FILE=$(grep -l "Plugin Name:" ./*.php 2>/dev/null | head -n 1 || true)
+            if [ -n "$MAIN_FILE" ]; then
+              PHP=$(grep -m1 -iE '^[[:space:]*#@]*Requires PHP:' "$MAIN_FILE" | sed -E 's/.*Requires PHP:[[:space:]]*//I; s/[[:space:]]+$//' || true)
+            fi
+            if [ -z "$PHP" ] && [ -f readme.txt ]; then
+              PHP=$(grep -m1 -iE '^Requires PHP:' readme.txt | sed -E 's/.*Requires PHP:[[:space:]]*//I; s/[[:space:]]+$//' || true)
+            fi
+            [ -n "$PHP" ] || PHP=$(jq -r '.config.platform.php // empty' composer.json)
+          fi
+          if ! [[ "$PHP" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::No PHP version: pass php_version, or declare Requires PHP in the main plugin file or readme.txt."
+            exit 1
+          fi
+          PHP=$(cut -d. -f1,2 <<< "$PHP")
+
+          # Composer script: input, else test:php, else test.
+          SCRIPT="$SCRIPT_INPUT"
+          if [ -z "$SCRIPT" ]; then
+            if jq -e '.scripts["test:php"]' composer.json >/dev/null; then
+              SCRIPT="test:php"
+            elif jq -e '.scripts.test' composer.json >/dev/null; then
+              SCRIPT="test"
+            else
+              echo "::error::composer.json declares no test script (test:php or test)."
+              exit 1
+            fi
+          elif ! jq -e --arg s "$SCRIPT" '.scripts[$s]' composer.json >/dev/null; then
+            echo "::error::composer.json has no '$SCRIPT' script."
+            exit 1
+          fi
+
+          # Every command the script runs, following @script references.
+          expand() {
+            local name="$1" depth="$2" cmd
+            [ "$depth" -lt 10 ] || return 0
+            while IFS= read -r cmd; do
+              if [[ "$cmd" =~ ^@([^[:space:]]+) ]] && ! [[ "${BASH_REMATCH[1]}" =~ ^(php|composer|putenv)$ ]]; then
+                expand "${BASH_REMATCH[1]}" $((depth + 1))
+              else
+                echo "$cmd"
+              fi
+            done < <(jq -r --arg n "$name" '.scripts[$n] // empty | if type == "array" then .[] else . end' composer.json)
+          }
+          COMMANDS=$(expand "$SCRIPT" 0)
+          COMPOSER_RUNS_NODE=false
+          if grep -qE '(^|[[:space:];&|(/])(node|npm|npx)([[:space:]]|$)' <<< "$COMMANDS"; then
+            COMPOSER_RUNS_NODE=true
+          fi
+
+          # JS suite: package.json's test script, else Composer's test:js when it did not just run.
+          JS_SUITE=none
+          if [ -f package.json ] && jq -e '.scripts.test' package.json >/dev/null; then
+            JS_SUITE=npm
+          elif jq -e '.scripts["test:js"]' composer.json >/dev/null && [ "$SCRIPT" != "test:js" ]; then
+            JS_SUITE=composer
+          fi
+          case "$RUN_JS" in
+            auto)
+              JS="$JS_SUITE"
+              if [ "$JS" != none ] && [ "$COMPOSER_RUNS_NODE" = true ]; then
+                echo "composer $SCRIPT already calls node/npm; skipping the separate JS step."
+                JS=none
+              fi ;;
+            true)
+              JS="$JS_SUITE"
+              if [ "$JS" = none ]; then
+                echo "::error::run_js is 'true' but there is no package.json test script or Composer test:js script."
+                exit 1
+              fi ;;
+            false) JS=none ;;
+            *)
+              echo "::error::run_js must be 'auto', 'true' or 'false', not '$RUN_JS'."
+              exit 1 ;;
+          esac
+          NODE=false
+          { [ "$JS" != none ] || [ "$COMPOSER_RUNS_NODE" = true ]; } && NODE=true
+
+          CORE=$(jq -r '(.require["gravityops/core"] // ."require-dev"["gravityops/core"]) // empty' composer.json)
+          if [ -n "$CORE" ] && [ "$HAS_CORE_KEY" != true ]; then
+            echo "::error::composer.json requires gravityops/core $CORE; pass the SSH_PRIVATE_KEY_GRAVITYOPS_CORE secret."
+            exit 1
+          fi
+
+          {
+            echo "php=$PHP"
+            echo "script=$SCRIPT"
+            echo "js=$JS"
+            echo "node=$NODE"
+            echo "core=$CORE"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ steps.plan.outputs.php }}
+          tools: composer
+          coverage: none
+
+      - name: Setup Node
+        if: ${{ steps.plan.outputs.node == 'true' }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Setup SSH Agent
+        if: ${{ steps.plan.outputs.core != '' }}
+        uses: webfactory/ssh-agent@v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY_GRAVITYOPS_CORE }}
+
+      # Same swap as deploy.yml, with dev dependencies: drop the ../../../gravityops path
+      # repository and require core at the plugin's pin from the VCS repository.
+      - name: Install dependencies
+        env:
+          CORE_VERSION: ${{ steps.plan.outputs.core }}
+        run: |
+          if [ -n "$CORE_VERSION" ]; then
+            composer config repositories.gravityops-local --unset 2>/dev/null || true
+            if ! jq -e '[.repositories[]? | select(.type == "vcs" and ((.url // "") | test("gravityops")))] | length > 0' composer.json >/dev/null; then
+              composer config repositories.gravityops-remote '{"type": "vcs", "url": "git@github.com:BrightLeaf-Digital/gravityops.git", "no-api": true}'
+            fi
+            composer config minimum-stability stable
+            composer config prefer-stable true
+            composer require "gravityops/core:${CORE_VERSION}@stable" --no-progress --no-interaction
+            # Core is installed; the tests get no access to the key.
+            ssh-add -D
+          else
+            composer install --no-progress --no-interaction
+          fi
+
+      - name: PHP tests (composer ${{ steps.plan.outputs.script }})
+        env:
+          SCRIPT: ${{ steps.plan.outputs.script }}
+        run: composer run-script --no-interaction "$SCRIPT"
+
+      - name: JS tests (npm test)
+        if: ${{ steps.plan.outputs.js == 'npm' }}
+        run: |
+          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm test
+
+      - name: JS tests (composer test:js)
+        if: ${{ steps.plan.outputs.js == 'composer' }}
+        run: composer run-script --no-interaction test:js
