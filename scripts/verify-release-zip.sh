@@ -3,9 +3,10 @@ set -uo pipefail
 
 # Checks a built plugin zip against the source it was built from, before it ships.
 #
-# The deploy workflow and bundle-plugin.sh both decide what goes into the zip with lists
-# (zip_files is an allowlist; bundle-plugin.sh an rsync exclude list). A new top-level
-# directory that a list does not name silently vanishes from the release. GravityKit added
+# The deploy workflow and bundle-plugin.sh both zip the "ship" list in the plugin's
+# release.json (older checkouts: the caller's zip_files allowlist and bundle-plugin.sh's
+# rsync exclude list). A new top-level directory that a list does not name vanishes from
+# the release. GravityKit added
 # the same kind of check after a build target pointed at moved paths and built nothing for
 # six months. This script asserts, against the unzipped artifact:
 #
@@ -27,6 +28,10 @@ set -uo pipefail
 #               is still checked for presence and VERSION, but not compared file by file.
 #   --exclude   Extra tracked paths the zip is allowed to omit (fnmatch, repeatable).
 #
+# A release.json in SOURCE_DIR adds its "dev" entries (and everything under them) to the
+# paths the zip may omit; scripts/preflight.sh has already made sure every tracked
+# top-level path is either shipped or listed there.
+#
 # Lives in the public .github repo so the deploy workflow can fetch it; scripts/
 # verify-release-zip.sh runs this copy for local builds (bundle-plugin.sh).
 #
@@ -40,7 +45,7 @@ ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)
-      sed -n '3,33p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'
+      sed -n '3,38p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     --core-dir)
@@ -102,6 +107,19 @@ DEV_ONLY = [
     "phpunit*.xml*", "pcp.json", "tools/*",
     "*/.gitignore", "*/.gitattributes",
 ]
+# release.json's dev entries are deliberately not shipped.
+manifest_path = os.path.join(source, "release.json")
+if os.path.isfile(manifest_path):
+    try:
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest_dev = json.load(handle).get("dev", [])
+    except (json.JSONDecodeError, OSError, AttributeError) as error:
+        print(f"   ❌ release.json could not be read: {error}")
+        sys.exit(2)
+    for entry in manifest_dev:
+        if isinstance(entry, str) and entry.strip("/"):
+            DEV_ONLY += [entry.strip("/"), entry.strip("/") + "/*"]
+
 # Rewritten by the build on purpose, and optional in the zip (only Composer reads it).
 REWRITTEN = {"composer.json"}
 

@@ -45,7 +45,7 @@ on:
         required: false
         default: false
       zip_files:
-        description: 'Files and directories to include in the zip'
+        description: 'Fallback for a plugin with no release.json: files and directories to include in the zip. release.json "ship" wins when present.'
         type: string
         required: false
       verify_zip_exclude:
@@ -200,6 +200,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      # What ships is the plugin's release.json "ship" list, the same file scripts/preflight.sh
+      # checks before the tag: every tracked top-level path must be classified as ship or dev
+      # there, so a new directory cannot be forgotten in a list kept somewhere else. The
+      # zip_files input remains only as the fallback for a plugin that has no release.json yet.
+      - name: Read the ship list
+        env:
+          INPUT_ZIP_FILES: ${{ inputs.zip_files }}
+        run: |
+          if [ -f release.json ]; then
+            if ! SHIP=$(jq -er '.ship | if type == "array" and length > 0 and all(type == "string" and length > 0) then join(" ") else error("ship must be a non-empty list of strings") end' release.json); then
+              echo "::error::release.json has no valid ship list."
+              exit 1
+            fi
+            echo "Ship list from release.json: $SHIP"
+          elif [ -n "$INPUT_ZIP_FILES" ]; then
+            SHIP="$INPUT_ZIP_FILES"
+            echo "::warning::No release.json; using the caller's zip_files input."
+          else
+            echo "::error::No release.json and no zip_files input, so nothing says what to ship."
+            exit 1
+          fi
+          echo "ZIP_FILES=$SHIP" >> "$GITHUB_ENV"
+
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
@@ -300,7 +323,7 @@ jobs:
 
       # A "silence is golden" index.php in every directory that lacks one, so a host with
       # directory listing enabled shows an empty page. Kept in step with scripts/bundle-plugin.sh.
-      # Subdirectories reach the zip through zip_files; the zip steps add the root index.php.
+      # Subdirectories reach the zip through the ship list; the zip steps add the root index.php.
       - name: Add index.php to every directory
         run: |
           find . \( -name .git -o -name node_modules \) -prune -o -type d -exec sh -c '[ -e "$1/index.php" ] || printf "<?php\n// Silence is golden.\n" > "$1/index.php"' _ {} \;
@@ -309,19 +332,21 @@ jobs:
         if: ${{ needs.release_config.outputs.deploy_to_freemius == 'true' }}
         run: |
           mkdir -p build
-          zip -r build/plugin.zip ${{ inputs.zip_files }}
-          # The root index.php ships whether or not zip_files names it (a re-add just updates it).
+          # Word splitting and globbing are intended: the ship list holds patterns such as
+          # *.php, expanded here in the plugin root.
+          # shellcheck disable=SC2086
+          zip -r build/plugin.zip $ZIP_FILES
+          # The root index.php ships whether or not the ship list names it (a re-add just updates it).
           zip build/plugin.zip index.php
 
-      # zip_files is an allowlist, so a new directory it does not name silently disappears
-      # from the release. Check the artifact against the tracked source, and the bundled
-      # core against its pinned tag, before anything is published. The checker lives in this
-      # (public) repo at scripts/verify-release-zip.sh; the local build runs the same file.
-      # The WordPress.org-only path builds its zip later from the same zip_files, so an
-      # identical zip is checked here.
+      # The ship list is an allowlist, so a directory it does not name is missing from the
+      # release. Check the artifact against the tracked source, and the bundled core against
+      # its pinned tag, before anything is published. The checker lives in this (public) repo
+      # at scripts/verify-release-zip.sh and reads release.json's dev list; the local build
+      # runs the same file. The WordPress.org-only path builds its zip later from the same
+      # ship list, so an identical zip is checked here.
       - name: Verify zip contents
         env:
-          ZIP_FILES: ${{ inputs.zip_files }}
           VERIFY_ZIP_EXCLUDE: ${{ inputs.verify_zip_exclude }}
         run: |
           curl -fsSL https://raw.githubusercontent.com/BrightLeaf-Digital/.github/main/scripts/verify-release-zip.sh -o "$RUNNER_TEMP/verify-release-zip.sh"
@@ -330,7 +355,7 @@ jobs:
           ZIP="build/plugin.zip"
           if [ ! -f "$ZIP" ]; then
             ZIP="$RUNNER_TEMP/verify-plugin.zip"
-            # Word splitting is intended: zip_files is a list of patterns.
+            # Word splitting is intended: the ship list is a list of patterns.
             # shellcheck disable=SC2086
             zip -rq "$ZIP" $ZIP_FILES
             zip -q "$ZIP" index.php
@@ -424,11 +449,12 @@ jobs:
               exit 1
             fi
           else
-            # Local build logic using zip_files
-            # We use a temp zip to respect the zip_files patterns and wildcards accurately.
+            # Local build logic using the ship list
+            # We use a temp zip to respect the ship list's patterns and wildcards accurately.
             # build/ is only created by the Create Zip step, which is skipped on this path.
             mkdir -p build
-            zip -r build/local-plugin.zip ${{ inputs.zip_files }}
+            # shellcheck disable=SC2086
+            zip -r build/local-plugin.zip $ZIP_FILES
             zip build/local-plugin.zip index.php
             unzip build/local-plugin.zip -d plugin-dir
           fi
