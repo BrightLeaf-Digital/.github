@@ -614,19 +614,57 @@ jobs:
           fi
           echo "Processing documentation for $PRODUCT_ID..."
           # Convert Markdown to HTML fragments
-          # Use gfm, --wrap=none and strip trailing spaces to avoid unintended line breaks
-          find docs -name "*.md" -exec sh -c 'sed "s/[[:space:]]*$//" "$1" | pandoc -f gfm -t html --wrap=none -o "$1.html"' _ {} \;
+          # Use gfm, --wrap=none and strip trailing spaces to avoid unintended line breaks.
+          # Front matter is dropped first, because pandoc refuses a file whose front matter is
+          # not valid YAML. The service reads it from the .md, which goes in the zip unchanged.
+          # Same rule as FrontMatter::parse() in the service and scripts/sync-docs.sh.
+          strip_front_matter() {
+            awk '
+              { lines[NR] = $0 }
+              END {
+                start = 1
+                if (lines[1] ~ /^---[ \t\r]*$/ && lines[2] ~ /[^ \t\r]/) {
+                  for (i = 2; i <= NR && i <= 51; i++) {
+                    if (lines[i] ~ /^(---|\.\.\.)[ \t\r]*$/) { if (has_key) start = i + 1; break }
+                    if (lines[i] ~ /^[A-Za-z0-9_-]+[ \t]*:/) has_key = 1
+                  }
+                }
+                for (i = start; i <= NR; i++) print lines[i]
+              }
+            '
+          }
+          while IFS= read -r -d '' md_file; do
+            if ! sed 's/[[:space:]]*$//' "$md_file" | strip_front_matter | pandoc -f gfm -t html --wrap=none -o "$md_file.html"; then
+              rm -f "$md_file.html"
+              echo "::warning::Could not convert $md_file; the service will use its basic Markdown renderer."
+            fi
+          done < <(find docs -name "*.md" -print0)
           # Zip and POST; a rejected sync fails the release so the docs gap is visible.
-          # The docs endpoint accepts directories and Markdown/HTML only, so leave out the
+          # The zip takes all of docs/, images included. The docs endpoint accepts directories,
+          # Markdown/HTML and docs/images (png, jpg, jpeg, webp, gif) only, so leave out the
           # silence-is-golden index.php files added for the plugin zip.
           zip -r docs.zip docs/ -x '*/index.php'
           umask 077
           printf 'x-api-key: %s\n' "$API_KEY" > "$RUNNER_TEMP/docs-headers"
+          SYNC_STATUS=0
           curl -sS --fail-with-body -X POST "$DOCS_SYNC_URL" \
             -H "@$RUNNER_TEMP/docs-headers" \
             -F "product_id=$PRODUCT_ID" \
-            -F "docs_zip=@docs.zip"
+            -F "docs_zip=@docs.zip" \
+            -o "$RUNNER_TEMP/docs-response.json" || SYNC_STATUS=$?
           rm -f "$RUNNER_TEMP/docs-headers"
+          cat "$RUNNER_TEMP/docs-response.json" 2>/dev/null || true
+          echo
+          if [ "$SYNC_STATUS" -ne 0 ]; then
+            exit "$SYNC_STATUS"
+          fi
+          # Bad front matter and missing images are warnings, not failures. A service without
+          # these fields prints nothing here.
+          jq -r '
+            def line: tostring | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+            ((.warnings // [])[] | "::warning title=Docs sync::" + line),
+            ((.unused_images // []) | select(length > 0) | "::notice title=Docs sync::" + (length | line) + " uploaded docs image(s) are no longer used; they stay in the media library.")
+          ' "$RUNNER_TEMP/docs-response.json" || true
 
       - name: Record Release
         env:
